@@ -76,6 +76,32 @@ def test_worker_block_is_not_auto_promoted_by_recompute_ready(kanban_home: Path)
             assert kb.get_task(conn, tid).status == "blocked"
 
 
+def test_initial_blocked_task_is_sticky_until_explicit_unblock(kanban_home: Path) -> None:
+    """Creation-time operator holds must survive unrelated graph refreshes."""
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="hold before dispatch",
+            initial_status="blocked",
+        )
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert task.block_kind == "needs_input"
+        assert [event.kind for event in kb.list_events(conn, tid)][-1] == "blocked"
+
+        for _ in range(5):
+            assert kb.recompute_ready(conn) == 0
+            held = kb.get_task(conn, tid)
+            assert held is not None
+            assert held.status == "blocked"
+
+        assert kb.unblock_task(conn, tid)
+        resumed = kb.get_task(conn, tid)
+        assert resumed is not None
+        assert resumed.status == "ready"
+
+
 
 
 # ---------------------------------------------------------------------------

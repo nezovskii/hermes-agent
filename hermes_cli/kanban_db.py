@@ -3554,6 +3554,26 @@ def create_task(
                         "provider_override": provider_override,
                     },
                 )
+                if initial_status == "blocked":
+                    # ``--initial-status blocked`` is an explicit operator hold,
+                    # not a dependency/circuit-breaker state. Persist the same
+                    # sticky evidence as ``kanban block --kind needs_input`` so
+                    # recompute_ready cannot silently promote the card merely
+                    # because it has no unfinished parents.
+                    conn.execute(
+                        "UPDATE tasks SET block_kind = 'needs_input' WHERE id = ?",
+                        (task_id,),
+                    )
+                    _append_event(
+                        conn,
+                        task_id,
+                        "blocked",
+                        {
+                            "reason": "created with initial_status=blocked",
+                            "kind": "needs_input",
+                            "source_status": "ready",
+                        },
+                    )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
             return task_id
         except sqlite3.IntegrityError:
