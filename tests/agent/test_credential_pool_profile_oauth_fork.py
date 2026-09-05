@@ -570,6 +570,146 @@ def test_heal_consolidates_existing_forks_to_the_live_copy(fleet, caplog):
         assert store["credential_pool"]["openai"][0]["access_token"] == "sk-static-key"
 
 
+def test_heal_never_discards_only_refresh_token_for_fresher_access_only_root(fleet):
+    """A newer access-only shadow is not a complete OAuth grant."""
+    import base64
+    from agent.credential_pool import load_pool
+
+    def jwt(sub, exp):
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"sub": sub, "exp": exp}).encode()
+        ).rstrip(b"=")
+        return "h." + payload.decode() + ".s"
+
+    root = fleet["root"]
+    now = int(time.time())
+    root_access = jwt("same", now + 7200)
+    profile_access = jwt("same", now + 3600)
+    root_store = json.loads((root / "auth.json").read_text())
+    root_store["credential_pool"]["xai-oauth"] = [{
+        "id": "xai", "auth_type": "oauth", "priority": 0,
+        "source": "manual:device_code", "access_token": root_access,
+    }]
+    root_store["providers"]["xai-oauth"] = {
+        "auth_mode": "oauth_device_code",
+        "tokens": {"access_token": root_access},
+    }
+    (root / "auth.json").write_text(json.dumps(root_store))
+
+    kid = _profile(fleet, "kid")
+    kid_store = {
+        "version": 1,
+        "providers": {"xai-oauth": {
+            "auth_mode": "oauth_device_code",
+            "tokens": {
+                "access_token": profile_access,
+                "refresh_token": "sole-provider-refresh",
+            },
+        }},
+        "credential_pool": {"xai-oauth": [{
+            "id": "xai", "auth_type": "oauth", "priority": 0,
+            "source": "manual:device_code", "access_token": profile_access,
+            "refresh_token": "sole-pool-refresh",
+        }]},
+    }
+    (kid / "auth.json").write_text(json.dumps(kid_store))
+
+    fleet["use"](kid)
+    pool = load_pool("xai-oauth")
+    healed_root = json.loads((root / "auth.json").read_text())
+    rows = healed_root["credential_pool"]["xai-oauth"]
+    provider = healed_root["providers"]["xai-oauth"]
+    assert rows[0]["refresh_token"] == "sole-pool-refresh"
+    assert provider["tokens"]["refresh_token"] == "sole-provider-refresh"
+    assert rows[0]["access_token"] == root_access
+    assert "xai" in [entry.id for entry in pool.entries()]
+    assert pool._borrowed_root_ids
+    healed_kid = json.loads((kid / "auth.json").read_text())
+    assert "xai-oauth" not in healed_kid["credential_pool"]
+    assert "xai-oauth" not in healed_kid["providers"]
+
+
+@pytest.mark.parametrize("provider", ["openai-codex", "xai-oauth"])
+def test_heal_never_discards_only_refresh_token_for_fresher_access_only_profile(fleet, provider):
+    """The reverse case: the copied profile row rotated later but carries no refresh token."""
+    from agent.credential_pool import load_pool
+
+    root, kid = fleet["root"], _profile(fleet, "kid")
+    row = {"id": "one", "auth_type": "oauth", "priority": 0, "source": "manual:device_code"}
+    root_store = json.loads((root / "auth.json").read_text())
+    root_store["providers"].pop(provider, None)
+    root_store["credential_pool"][provider] = [{
+        **row, "access_token": "older-access", "refresh_token": "sole-refresh", "last_refresh": "2026-01-01T00:00:00Z"}]
+    (root / "auth.json").write_text(json.dumps(root_store))
+    (kid / "auth.json").write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {
+        provider: [{**row, "access_token": "newer-access", "last_refresh": "2026-01-02T00:00:00Z"}]}}))
+
+    fleet["use"](kid)
+    load_pool(provider)
+    healed, = json.loads((root / "auth.json").read_text())["credential_pool"][provider]
+    assert (healed["access_token"], healed["refresh_token"]) == ("newer-access", "sole-refresh")
+    assert provider not in json.loads((kid / "auth.json").read_text())["credential_pool"]
+
+
+def test_heal_never_discards_the_only_refresh_token_of_the_login_file(fleet):
+    """The same rule for ``.anthropic_oauth.json``: root's copy is newer but has no refresh token."""
+    from agent.credential_pool import load_pool
+
+    root, kid, now = fleet["root"], _profile(fleet, "kid"), int(time.time() * 1000)
+    (root / "auth.json").write_text(json.dumps({"version": 1, "providers": {}, "credential_pool": {}}))
+    (root / ".anthropic_oauth.json").write_text(json.dumps(
+        {"accessToken": "newer-access", "expiresAt": now + 7_200_000}))
+    (kid / ".anthropic_oauth.json").write_text(json.dumps(
+        {"accessToken": "older-access", "refreshToken": "sole-refresh", "expiresAt": now + 3_600_000}))
+
+    fleet["use"](kid)
+    load_pool("anthropic")
+    healed = json.loads((root / ".anthropic_oauth.json").read_text())
+    assert (healed["accessToken"], healed["refreshToken"]) == ("newer-access", "sole-refresh")
+    assert not (kid / ".anthropic_oauth.json").exists()
+
+
+@pytest.mark.parametrize("newer_file", [True, False], ids=["the profile's file is newer", "no newer file"])
+def test_a_recovered_refresh_token_survives_the_step_that_aligns_root_s_two_copies(fleet, newer_file):
+    """Root keeps the login in its pool row and in its login file. The next load seeds the row from the file."""
+    from agent.credential_pool import load_pool
+
+    root, kid, hour = fleet["root"], _profile(fleet, "kid"), 3_600_000
+    now = int(time.time() * 1000)
+    def pool(token, expires, **more):
+        return json.dumps({"version": 1, "providers": {}, "credential_pool": {"anthropic": [
+            {"id": "one", "label": "x", "auth_type": "oauth", "priority": 0, "source": "hermes_pkce",
+             "access_token": token, "expires_at_ms": expires, **more}]}})
+    def login(token, expires):
+        return json.dumps({"accessToken": token, "refreshToken": "", "expiresAt": expires})
+    (root / "auth.json").write_text(pool("root-access", now + 2 * hour))
+    (root / ".anthropic_oauth.json").write_text(login("root-access", now + 2 * hour))
+    (kid / "auth.json").write_text(pool("old-access", now + hour, refresh_token="sole-refresh"))
+    if newer_file:
+        (kid / ".anthropic_oauth.json").write_text(login("new-access", now + 3 * hour))
+
+    fleet["use"](kid)
+    load_pool("anthropic")
+    fleet["use"](root)
+    (entry,) = load_pool("anthropic").entries()
+    assert entry.refresh_token == "sole-refresh"
+    assert entry.access_token == ("new-access" if newer_file else "root-access")
+    assert json.loads((root / ".anthropic_oauth.json").read_text())["refreshToken"] == "sole-refresh"
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["under tokens", "flat (nous)"])
+def test_heal_keeps_a_recovered_refresh_token_where_the_provider_reads_it(nested):
+    from hermes_cli.auth_oauth_grants import _block_tokens, _heal_forked_provider_block
+
+    def store(**pair):
+        return {"providers": {"p": {"auth_mode": "oauth", **({"tokens": pair} if nested else pair)}}}
+    root = store(access_token="same")
+    assert _heal_forked_provider_block(store(access_token="same", refresh_token="sole"), root, "p") == (False, True)
+    block = root["providers"]["p"]
+    assert ("tokens" in block) is nested and block["auth_mode"] == "oauth"
+    assert _block_tokens(block)["refresh_token"] == "sole" and _block_tokens(block)["access_token"] == "same"
+
+
 def test_heal_is_idempotent_and_logs_once(fleet, caplog):
     import logging
     from agent.credential_pool import load_pool
