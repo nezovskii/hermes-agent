@@ -533,6 +533,27 @@ def _adopt_oauth_material(target: dict[str, Any], winner: dict[str, Any]) -> dic
     return merged
 
 
+def _preserve_missing_refresh_token(
+    target: dict[str, Any], source: dict[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    """Carry the sole refresh token without replacing fresher access material.
+
+    A newer access-only shadow is not a complete OAuth grant. Consolidation
+    may retain that access token, but it must retain the only refresh-capable
+    material before removing the profile copy.
+    """
+    target_refresh = target.get("refresh_token")
+    source_refresh = source.get("refresh_token")
+    if (
+        isinstance(target_refresh, str)
+        and target_refresh.strip()
+    ) or not (isinstance(source_refresh, str) and source_refresh.strip()):
+        return target, False
+    merged = dict(target)
+    merged["refresh_token"] = source_refresh
+    return merged, True
+
+
 def _singleton_as_row(path: Path) -> Optional[dict[str, Any]]:
     """Read a ``.anthropic_oauth.json`` as a pool-row-shaped dict, or None."""
     try:
@@ -572,16 +593,12 @@ def heal_forked_single_use_oauth_grants(provider_id: str) -> Optional[dict[str, 
 
 def _heal_forked_provider_block(
     profile_store: dict[str, Any], root_store: dict[str, Any], provider_id: str,
-    lineage_proven: bool = False) -> Optional[bool]:
-    """Consolidate a forked ``providers.<id>`` device-code block into root.
+    lineage_proven: bool = False) -> Optional[tuple[bool, bool]]:
+    """Consolidate a copied device-code block while retaining its sole refresh token.
 
-    *lineage_proven* carries the pool-row verdict: a profile row that matched root by copied id
-    or shared tokens proves the fork even after both sides rotated past token equality. Root's
-    ``load_pool()`` re-seeds its ``device_code`` row FROM this block, so leaving root's block on
-    the spent pair would undo the pool-row heal on the next root load.
+    lineage_proven carries the pool-row verdict after both token pairs rotate.
+    Returns (adopted, preserved_refresh) for a removed profile copy, else None.
 
-    Returns None when nothing matched, False when the profile copy was dropped (root already
-    newest), True when the profile copy was fresher and was adopted into root.
     """
     p_providers, r_providers = profile_store.get("providers"), root_store.get("providers")
     if not (isinstance(p_providers, dict) and isinstance(r_providers, dict)):
@@ -604,10 +621,23 @@ def _heal_forked_provider_block(
     ):
         return None
     adopted = _oauth_fresher(p_flat, r_flat)
+    preserved_refresh = False
     if adopted:
         r_providers[provider_id] = dict(p_block)
+    else:
+        merged_tokens, preserved_refresh = _preserve_missing_refresh_token(
+            r_flat, p_flat
+        )
+        if preserved_refresh:
+            merged_block = dict(r_block)
+            merged_block["tokens"] = {
+                key: value
+                for key, value in merged_tokens.items()
+                if key != "last_refresh"
+            }
+            r_providers[provider_id] = merged_block
     del p_providers[provider_id]
-    return adopted
+    return adopted, preserved_refresh
 
 
 def _stat_sig(p: Optional[Path]) -> Optional[tuple[int, int, int, int]]:
@@ -654,7 +684,12 @@ class _HealPass:
         self.profile_store, self.root_store = profile_store, root_store
         self.provider_id = provider_id
         self.summary: dict[str, Any] = {
-            "adopted": False, "stripped_ids": [], "files": [], "providers_block": False}
+            "adopted": False,
+            "preserved_refresh": False,
+            "stripped_ids": [],
+            "files": [],
+            "providers_block": False,
+        }
         self.profile_changed = self.root_changed = False
         self.lineage_proven = False  # a profile pool row matched root by copied id / shared tokens
         self.p_pool, self.p_rows = _pool_rows(profile_store, provider_id)
@@ -670,6 +705,11 @@ class _HealPass:
         if merged is not None:
             self.r_rows[idx] = merged
             self.root_changed = self.summary["adopted"] = True
+            return
+        merged, preserved = _preserve_missing_refresh_token(self.r_rows[idx], row)
+        if preserved:
+            self.r_rows[idx] = merged
+            self.root_changed = self.summary["preserved_refresh"] = True
 
     def _adopt_root_singleton(self, row: dict[str, Any]) -> None:
         merged = _adopt_if_fresher(self.root_singleton_row, row)
@@ -713,8 +753,11 @@ class _HealPass:
             self.profile_store, self.root_store, self.provider_id, self.lineage_proven)
         if block_result is not None:
             self.profile_changed = self.summary["providers_block"] = True
-            if block_result:
+            adopted, preserved_refresh = block_result
+            if adopted:
                 self.root_changed = self.summary["adopted"] = True
+            elif preserved_refresh:
+                self.root_changed = self.summary["preserved_refresh"] = True
 
     def forked_singleton(self, profile_singleton: Optional[Path]) -> Optional[dict[str, Any]]:
         if profile_singleton is None or not profile_singleton.exists():
@@ -783,7 +826,13 @@ class _HealPass:
             (", ".join(summary["files"]), summary["files"])) if present]
         verdict = (
             "profile copy was the live pair; root updated"
-            if summary["adopted"] else "root copy already newest; profile copy dropped")
+            if summary["adopted"]
+            else (
+                "root kept newer access and recovered missing refresh token"
+                if summary["preserved_refresh"]
+                else "root copy already newest; profile copy dropped"
+            )
+        )
         return (
             f"profile {profile_name}: consolidated forked {self.provider_id} OAuth grant "
             f"({'; '.join(log_bits) or 'no-op'}) into the root grant — {verdict}; "
