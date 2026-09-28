@@ -849,7 +849,8 @@ def _no_code_error(code: str) -> Optional[str]:
 
 
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
-                 task_id: Optional[str] = None, local: bool = False):
+                 task_id: Optional[str] = None, local: bool = False,
+                 session_scope: str = "auto"):
     """Run Python code through the browser-use CLI, and return its output"""
     from agent.redact import redact_sensitive_text
     from tools.context import hosted_tool_refusal
@@ -867,6 +868,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # literal stays on the route the previous call took.
     route_key = _backend_cache_key(task_id, session)
     local_sidecar = verdict.local_sidecar if _URL_RE.search(code) else _exec_route_is_sidecar.get(route_key, False)
+
+    session_scope = str(session_scope or "auto").strip().lower()
+    if session_scope not in {"auto", "persistent", "task"}:
+        return tool_error("Invalid session_scope: use 'auto', 'persistent', or 'task'.")
 
     cmd = _find_cli()
     if not cmd:
@@ -901,6 +906,28 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     session_cache_key = (env.pop(_REAL_PROFILE_KEY_SENTINEL, None)
                          or _backend_cache_key(task_id, session, sidecar=local_sidecar))
 
+    # ``auto`` covers ephemeral agent turns without changing the default/shared
+    # browser or an explicitly persistent named session. A task id is supplied by
+    # the normal agent dispatcher; direct/legacy callers without one remain
+    # persistent. Only an exclusive private backend can ever be task-owned.
+    # This preserves personal Chrome/CDP and named persistent workflows while
+    # preventing ordinary private task browsers from leaking after finalization.
+    task_owned = session_scope == "task" or (
+        session_scope == "auto" and bool(task_id) and bool(session) and bool(private_browser)
+    )
+    lease = None
+    if task_owned:
+        if not private_browser:
+            return tool_error("task-scoped Browser Use sessions require a private Hermes or provider browser; "
+                              "they cannot attach to shared Chrome, a CDP override, or a real-profile browser.")
+        from tools.browser_use_lifecycle import acquire_task_session
+        lease, lease_error = acquire_task_session(task_id, session)
+        if lease_error:
+            return tool_error(lease_error)
+        if lease is None:  # defensive: a successful acquisition always returns its lease
+            return tool_error("task Browser Use session lease was not created")
+        env["BH_RUNTIME_DIR"] = str(lease.runtime_dir)
+
     workspace = _workspace_dir(task_id)
     if workspace:
         env["BH_AGENT_WORKSPACE"] = workspace
@@ -912,76 +939,81 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
+    try:
 
-    def dispatch() -> dict[str, Any]:
-        _attach_vault_supervisor(env, task_id)
-        with _driven_daemons_lock:
-            daemon = daemon_identity(env)
-            _driven_daemons[daemon] = hermes_home_key()
-        targets_log = _create_targets_log()
-        if targets_log:
-            env[CREATED_TARGETS_ENV] = targets_log
-        # The first call starts the daemon and may run long (navigation, user code): own it as soon as
-        # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
-        from agent.periodic_scheduler import schedule
-        owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
-        try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
-        except subprocess.TimeoutExpired:
-            return {"error_result": tool_error(
-                f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
-                f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
-                "append to workspace files — anything already written to the workspace is preserved."
-            )}
-        except OSError as e:
-            return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
-        finally:
-            env.pop(CREATED_TARGETS_ENV, None)
-            owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
-            if created := _consume_created_targets(targets_log):
-                record_session_created_targets(
-                    session_cache_key, created,
-                    cdp_url=env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "",
-                )
-            _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
+        def dispatch() -> dict[str, Any]:
+            _attach_vault_supervisor(env, task_id)
+            with _driven_daemons_lock:
+                daemon = daemon_identity(env)
+                _driven_daemons[daemon] = hermes_home_key()
+            targets_log = _create_targets_log()
+            if targets_log:
+                env[CREATED_TARGETS_ENV] = targets_log
+            # The first call starts the daemon and may run long (navigation, user code): own it as soon as
+            # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
+            from agent.periodic_scheduler import schedule
+            owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
+            try:
+                return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+            except subprocess.TimeoutExpired:
+                return {"error_result": tool_error(
+                    f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
+                    f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
+                    "append to workspace files — anything already written to the workspace is preserved."
+                )}
+            except OSError as e:
+                return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
+            finally:
+                env.pop(CREATED_TARGETS_ENV, None)
+                owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
+                if created := _consume_created_targets(targets_log):
+                    record_session_created_targets(
+                        session_cache_key, created,
+                        cdp_url=env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "",
+                    )
+                _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
-    if bot_desktop_browser:
-        from browser.session import run_fenced
-        dispatched = run_fenced({"features": {"local": True}}, dispatch)
-    else:
-        dispatched = dispatch()
-    _reload_if_republished(env, generation)
-    _own_harness_daemon(env)
-    if "proc" not in dispatched:
-        if "error_result" in dispatched:
-            return dispatched["error_result"]
-        return tool_result(dispatched)
-    proc = dispatched["proc"]
+        if bot_desktop_browser:
+            from browser.session import run_fenced
+            dispatched = run_fenced({"features": {"local": True}}, dispatch)
+        else:
+            dispatched = dispatch()
+        _reload_if_republished(env, generation)
+        _own_harness_daemon(env)
+        if "proc" not in dispatched:
+            if "error_result" in dispatched:
+                return dispatched["error_result"]
+            return tool_result(dispatched)
+        proc = dispatched["proc"]
 
-    # browser_vault fill registers injected values with this forced model-egress
-    # boundary. Preserve raw stdout only for screenshot-path detection below.
-    result = {
-        "success": proc.returncode == 0,
-        "exit_code": proc.returncode,
-        "output": redact_sensitive_text(proc.stdout, force=True),
-    }
-    if workspace:
-        result["workspace"] = workspace
-    if session:
-        result["session"] = session
-    result.update(_take_real_profile_note(route_key))
-    stderr = redact_sensitive_text((proc.stderr or "").strip(), force=True)
-    if len(stderr) > _STDERR_CAP_CHARS:
-        stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
-    if stderr:
-        result["stderr"] = stderr
-    screenshot = _find_screenshot(proc.stdout, started)
-    if screenshot:
-        result["screenshot_path"] = screenshot
-        native = _native_screenshot_result(result, screenshot)
-        if native is not None:
-            return native
-    return tool_result(result)
+        # browser_vault fill registers injected values with this forced model-egress
+        # boundary. Preserve raw stdout only for screenshot-path detection below.
+        result = {
+            "success": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "output": redact_sensitive_text(proc.stdout, force=True),
+        }
+        if workspace:
+            result["workspace"] = workspace
+        if session:
+            result["session"] = session
+        result.update(_take_real_profile_note(route_key))
+        stderr = redact_sensitive_text((proc.stderr or "").strip(), force=True)
+        if len(stderr) > _STDERR_CAP_CHARS:
+            stderr = stderr[:_STDERR_CAP_CHARS] + "\n… (stderr truncated)"
+        if stderr:
+            result["stderr"] = stderr
+        screenshot = _find_screenshot(proc.stdout, started)
+        if screenshot:
+            result["screenshot_path"] = screenshot
+            native = _native_screenshot_result(result, screenshot)
+            if native is not None:
+                return native
+        return tool_result(result)
+    finally:
+        if lease is not None:
+            from tools.browser_use_lifecycle import release_call
+            release_call(lease)
 
 
 _HEADER_BASE = (
@@ -1087,6 +1119,8 @@ BROWSER_EXEC_SCHEMA: dict[str, Any] = {
             "session": {"type": "string", "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session."},
             "timeout_s": {"type": "integer", "default": _DEFAULT_TIMEOUT_S,
                           "description": "Max seconds to wait for the code to finish.", "maximum": _MAX_TIMEOUT_S},
+            "session_scope": {"type": "string", "enum": ["auto", "persistent", "task"], "default": "auto",
+                              "description": "auto releases named private-browser sessions at the owning task finalizer; persistent always keeps the session; task requires an exclusive private browser. Shared/user Chrome is never task-owned."},
         },
         "required": ["code"],
     },
@@ -1115,7 +1149,7 @@ def _handle_browser_exec(args: dict, **kw):
         return record_browser_call(lambda: browser_exec(
             code=args.get("code", ""), session=args.get("session", "") or "",
             timeout_s=args.get("timeout_s", _DEFAULT_TIMEOUT_S), task_id=kw.get("task_id"),
-            local=bool(args.get("local", False)),
+            local=bool(args.get("local", False)), session_scope=args.get("session_scope", "auto"),
         ), lambda: browser_backend_name(local_engine=_exec_local_engine.get()))
     finally:
         _exec_local_engine.reset(token)
