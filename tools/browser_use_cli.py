@@ -44,7 +44,7 @@ from tools.browser_use_shot import ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_
 from utils import is_truthy_value
 from approval.gate import check_execute_code_guard
 from browser.exec_workspace import UnshowableWorkspaceFile, WorkspaceSnapshot
-from tools.context import clear_current_thread_interrupt
+from tools.context import clear_current_thread_interrupt, is_interrupted
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -1073,8 +1073,20 @@ def _exec_refusal(code: str, verdict: _CodeUrlVerdict,
 
 
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
-                 task_id: Optional[str] = None, local: bool = False):
+                 task_id: Optional[str] = None, local: bool = False, session_scope: str = "auto"):
     """Run Python code through the browser-use CLI, and return its output"""
+    task_leases: list = []  # the task-owned session lease of this call, if it took one
+    try:
+        return _browser_exec(code, session, timeout_s, task_id, local, session_scope, task_leases)
+    finally:
+        if task_leases:
+            from tools.browser_use_lifecycle import release_call
+            for task_lease in task_leases:
+                release_call(task_lease)
+
+
+def _browser_exec(code: str, session: str, timeout_s: int, task_id: Optional[str], local: bool,
+                  session_scope: str, task_leases: list):
     from agent.redact import redact_sensitive_text
     from tools.context import hosted_tool_refusal
     from tools.registry import tool_error, tool_result
@@ -1093,6 +1105,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # literal stays on the route the previous call took.
     route_key = _backend_cache_key(task_id, session)
     local_sidecar = verdict.local_sidecar if _URL_RE.search(code) else _exec_route_is_sidecar.get(route_key, False)
+
+    session_scope = str(session_scope or "auto").strip().lower()
+    if session_scope not in {"auto", "persistent", "task"}:
+        return tool_error("Invalid session_scope: use 'auto', 'persistent', or 'task'.")
 
     cmd = _find_cli()
     if not cmd:
@@ -1127,6 +1143,30 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                           pins=pins)
     session_cache_key = (env.pop(_REAL_PROFILE_KEY_SENTINEL, None)
                          or _backend_cache_key(task_id, session, sidecar=local_sidecar))
+
+    # ``auto`` covers ephemeral agent turns without changing the default/shared
+    # browser or an explicitly persistent named session. A task id is supplied by
+    # the normal agent dispatcher; direct/legacy callers without one remain
+    # persistent. Only an exclusive private backend can ever be task-owned.
+    # This preserves personal Chrome/CDP and named persistent workflows while
+    # preventing ordinary private task browsers from leaking after finalization.
+    task_owned = session_scope == "task" or (
+        session_scope == "auto" and bool(task_id) and bool(session) and bool(private_browser)
+    )
+    if task_owned:
+        if not private_browser:
+            return tool_error("task-scoped Browser Use sessions require a private Hermes or provider browser; "
+                              "they cannot attach to shared Chrome, a CDP override, or a real-profile browser.")
+        if is_interrupted():  # the task's finalizer may be over: a lease taken now would never be released
+            return tool_error("Nothing was run: the turn was stopped while its browser was starting.")
+        from tools.browser_use_lifecycle import acquire_task_session
+        task_lease, lease_error = acquire_task_session(task_id, session)
+        if lease_error:
+            return tool_error(lease_error)
+        if task_lease is None:  # defensive: a successful acquisition always returns its lease
+            return tool_error("task Browser Use session lease was not created")
+        task_leases.append(task_lease)
+        env["BH_RUNTIME_DIR"] = str(task_lease.runtime_dir)
 
     workspace = _workspace_dir(task_id)
     if workspace:
@@ -1328,6 +1368,8 @@ BROWSER_EXEC_SCHEMA: dict[str, Any] = {
             "session": {"type": "string", "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session."},
             "timeout_s": {"type": "integer", "default": _DEFAULT_TIMEOUT_S,
                           "description": "Max seconds to wait for the code to finish.", "maximum": _MAX_TIMEOUT_S},
+            "session_scope": {"type": "string", "enum": ["auto", "persistent", "task"], "default": "auto",
+                              "description": "auto releases named private-browser sessions at the owning task finalizer; persistent always keeps the session; task requires an exclusive private browser. Shared/user Chrome is never task-owned."},
         },
         "required": ["code"],
     },
@@ -1356,7 +1398,7 @@ def _handle_browser_exec(args: dict, **kw):
         return record_browser_call(lambda: browser_exec(
             code=args.get("code", ""), session=args.get("session", "") or "",
             timeout_s=args.get("timeout_s", _DEFAULT_TIMEOUT_S), task_id=kw.get("task_id"),
-            local=bool(args.get("local", False)),
+            local=bool(args.get("local", False)), session_scope=args.get("session_scope", "auto"),
         ), lambda: browser_backend_name(local_engine=_exec_local_engine.get()))
     finally:
         _exec_local_engine.reset(token)

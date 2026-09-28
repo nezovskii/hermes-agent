@@ -1867,6 +1867,13 @@ def run_conversation(
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
             end_turn_prompt_cache_warming(agent)
+            # LOCAL PATCH: browser sessions that this task owns end with it, also on the exits that skip
+            # ``cleanup_task_resources`` (exhausted retries). Persistent and shared sessions have no lease.
+            try:
+                from tools.browser_use_lifecycle import release_task_sessions
+                release_task_sessions(getattr(agent, "_current_task_id", None))
+            except Exception:
+                logger.warning("Failed to release the browser sessions of a task", exc_info=True)
         observation.result = result
     fence_result_reply(result)
     # Joined before settle_held_final so a held transform sees the lead, unless a collapsed partial already ran it.

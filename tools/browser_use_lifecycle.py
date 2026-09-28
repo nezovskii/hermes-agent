@@ -241,8 +241,8 @@ def _shutdown(lease: _TaskSessionLease) -> None:
 def _finish_lease(lease: _TaskSessionLease) -> None:
     """Release via vendor IPC, retrying a bounded number of failed attempts.
 
-    ``cleanup_task_resources`` normally runs only once for a completed,
-    cancelled, or timed-out task. Retrying here, rather than waiting for an
+    ``run_conversation`` releases only once, when a turn completed, failed,
+    was cancelled, or timed out. Retrying here, rather than waiting for an
     unrelated second finalizer call, gives a failed release a real opportunity
     to recover while retaining ownership throughout.
     """
