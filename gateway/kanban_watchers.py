@@ -16,7 +16,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, cast
 
 from agent.i18n import t
 
@@ -668,9 +668,31 @@ class GatewayKanbanWatchersMixin:
                             # outcome there, not by skipping the send here.
                             continue
                         try:
-                            _send_res = await adapter.send(
-                                sub["chat_id"], msg, metadata=metadata,
+                            send_task_actions = cast(
+                                Optional[Callable[..., Awaitable[Any]]],
+                                getattr(type(adapter), "send_kanban_task_actions", None),
                             )
+                            if (
+                                callable(send_task_actions)
+                                and task is not None
+                                and task.status not in {"done", "archived"}
+                                and bool(str(sub.get("user_id") or "").strip())
+                            ):
+                                _send_res = await send_task_actions(
+                                    adapter,
+                                    sub["chat_id"],
+                                    msg,
+                                    task_id=task.id,
+                                    board=board_slug,
+                                    title=task.title,
+                                    status=task.status,
+                                    priority=task.priority,
+                                    metadata=metadata,
+                                )
+                            else:
+                                _send_res = await adapter.send(
+                                    sub["chat_id"], msg, metadata=metadata,
+                                )
                             # A SendResult(success=False) without an exception
                             # (returned by push-capable adapters on a genuine
                             # transient failure) must count as a FAILED

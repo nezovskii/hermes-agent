@@ -3653,6 +3653,32 @@ def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     return Task.from_row(row) if row else None
 
 
+def reprioritize_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    priority: int,
+    *,
+    board: Optional[str] = None,
+) -> bool:
+    """Set task priority with an audit event; identical values are idempotent."""
+    priority = int(priority)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT priority FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        if int(row["priority"]) == priority:
+            return True
+        conn.execute(
+            "UPDATE tasks SET priority = ? WHERE id = ?",
+            (priority, task_id),
+        )
+        _append_event(conn, task_id, "reprioritized", {"priority": priority})
+    notify_task_updated(conn, task_id, ("priority",), board=board)
+    return True
+
+
 # Canonical sort-order mappings for ``hermes kanban list --sort``.
 # Each value is a raw SQL fragment appended after ``ORDER BY``.
 VALID_SORT_ORDERS: dict[str, str] = {

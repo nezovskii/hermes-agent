@@ -891,6 +891,12 @@ Subscriptions survive a task reaching `done` — completion is reversible (a rev
 
 A chat-originated auto-subscribe is created in `notify+wake` mode: on a terminal event the destination agent both receives the passive message **and** takes a real turn, so it can read the board context and reply in its own voice. See [Delivery modes](#delivery-modes) below.
 
+#### Telegram task-action buttons
+
+Non-final Kanban notifications on Telegram include native controls for **Complete**, **Start**, **Defer**, **Cancel**, and priority **P0-P3**. The labels follow incident-style ordering (`P0` highest) and map onto Kanban's higher-number-first queue as `P0=3`, `P1=2`, `P2=1`, `P3=0`. Controls appear only when the notifier has read both a real task and a persisted `kanban_notify_subs` row that records the originating Telegram user; ordinary assistant prose and legacy ownerless subscriptions never receive this keyboard.
+
+The callback carries the durable task id, not task state. On every tap Hermes authenticates the Telegram user, resolves exactly one subscription against the same chat, topic, and subscribing user, applies the action to the canonical board, then reads the task back before acknowledging or editing the Telegram card. The controls therefore survive gateway restarts. Deleted tasks, wrong chats/topics/users, ambiguous cross-board ids, and stale taps fail closed without a state change. `Start` queues eligible work; it never writes `running` directly because only the dispatcher may claim a task.
+
 ### Output truncation in messaging
 
 Gateway platforms have practical message-length caps. If `/kanban list`, `/kanban show`, or `/kanban tail` produce more than ~3800 characters of output, the response is truncated with a `… (truncated; use \`hermes kanban …\` in your terminal for full output)` footer. The CLI surface has no such cap.

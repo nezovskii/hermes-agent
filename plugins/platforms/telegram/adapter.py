@@ -6385,6 +6385,80 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_clarify failed: %s", self.name, _redact_telegram_error_text(e))
             return SendResult(success=False, error=_redact_telegram_error_text(e))
 
+    @staticmethod
+    def _kanban_task_keyboard(task_id: str, status: str = ""):
+        """Build restart-safe controls for one canonical Kanban task."""
+        if status in {"done", "archived"}:
+            return None
+        # Resolve through globals so static analyzers do not treat the lazy
+        # import fallback (``InlineKeyboardButton = Any``) as ``typing.Any``
+        # itself being instantiated. Runtime behavior is unchanged.
+        button_factory: Any = globals()["InlineKeyboardButton"]
+        markup_factory: Any = globals()["InlineKeyboardMarkup"]
+        return markup_factory([
+            [
+                button_factory("✅ Complete", callback_data=f"kt:complete:{task_id}"),
+                button_factory("▶ Start", callback_data=f"kt:start:{task_id}"),
+            ],
+            [
+                button_factory("⏸ Defer", callback_data=f"kt:defer:{task_id}"),
+                button_factory("🗑 Cancel", callback_data=f"kt:cancel:{task_id}"),
+            ],
+            [
+                button_factory("P0", callback_data=f"kt:p0:{task_id}"),
+                button_factory("P1", callback_data=f"kt:p1:{task_id}"),
+                button_factory("P2", callback_data=f"kt:p2:{task_id}"),
+                button_factory("P3", callback_data=f"kt:p3:{task_id}"),
+            ],
+        ])
+
+    async def send_kanban_task_actions(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        task_id: str,
+        board: Optional[str],
+        title: str,
+        status: str,
+        priority: int,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a subscribed Kanban notification with durable task controls."""
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            thread_id = self._metadata_thread_id(metadata)
+            reply_to_id = self._reply_to_message_id_for_send(
+                None, metadata, reply_to_mode=self._reply_to_mode
+            )
+            kwargs: Dict[str, Any] = {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "text": content,
+                "reply_markup": self._kanban_task_keyboard(task_id, status),
+                "reply_to_message_id": reply_to_id,
+                **self._link_preview_kwargs(),
+                **self._notification_kwargs(metadata),
+            }
+            kwargs.update(
+                self._thread_kwargs_for_send(
+                    chat_id,
+                    thread_id,
+                    metadata,
+                    reply_to_message_id=reply_to_id,
+                    reply_to_mode=self._reply_to_mode,
+                )
+            )
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning(
+                "[%s] send_kanban_task_actions failed: %s",
+                self.name,
+                _redact_telegram_error_text(e),
+            )
+            return SendResult(success=False, error=_redact_telegram_error_text(e))
+
     async def send_model_picker(
         self,
         chat_id: str,
@@ -7086,6 +7160,71 @@ class TelegramAdapter(BasePlatformAdapter):
                 query_thread_id=query_thread_id,
                 query_user_name=query_user_name,
             )
+            return
+
+        # --- Durable Kanban task actions (kt:action:task_id) ---
+        if data.startswith("kt:"):
+            parts = data.split(":", 2)
+            if len(parts) != 3:
+                await query.answer(text="Invalid task action.")
+                return
+            action, task_id = parts[1], parts[2]
+            from gateway.kanban_task_actions import (
+                VALID_ACTIONS,
+                apply_telegram_kanban_action,
+            )
+
+            valid_task_id = (
+                task_id.startswith("t_")
+                and len(task_id) <= 48
+                and all(ch.isalnum() or ch in {"_", "-"} for ch in task_id)
+            )
+            if action not in VALID_ACTIONS or not valid_task_id or query_message is None:
+                await query.answer(text="Invalid task action.")
+                return
+
+            caller_id = str(getattr(query.from_user, "id", ""))
+            if not self._is_callback_user_authorized(
+                caller_id,
+                chat_id=query_chat_id,
+                chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_name=query_user_name,
+            ):
+                await query.answer(text="⛔ You are not authorized to update this task.")
+                return
+
+            result = await asyncio.to_thread(
+                apply_telegram_kanban_action,
+                task_id=task_id,
+                action=action,
+                chat_id=str(query_chat_id or ""),
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_id=caller_id,
+            )
+            await query.answer(text=result.message[:200])
+            if not result.ok:
+                return
+
+            priority_label = {3: "P0", 2: "P1", 1: "P2", 0: "P3"}.get(
+                int(result.priority), f"priority {result.priority}"
+            )
+            board_label = f"[{result.board}] " if result.board else ""
+            card_text = (
+                f"<b>{_html.escape(board_label + result.task_id)}</b> "
+                f"{_html.escape(result.title)}\n"
+                f"Status: <code>{_html.escape(result.status)}</code> · "
+                f"{_html.escape(priority_label)}\n\n"
+                f"<i>{_html.escape(result.message)}</i>"
+            )
+            try:
+                await query.edit_message_text(
+                    text=card_text,
+                    parse_mode=getattr(ParseMode, "HTML", "HTML"),
+                    reply_markup=self._kanban_task_keyboard(result.task_id, result.status),
+                )
+            except Exception as exc:
+                logger.debug("[%s] task-action message edit failed: %s", self.name, exc)
             return
 
         # --- Exec approval callbacks (ea:choice:id) ---
