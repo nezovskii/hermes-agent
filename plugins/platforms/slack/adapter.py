@@ -1582,7 +1582,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             ("file_change", _noop), ("reaction_added", _reaction(False)),
             ("reaction_removed", _reaction(True)),
             ("assistant_thread_started", self._handle_assistant_thread_lifecycle_event),
-            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event)):
+            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event),
+            ("agent_session_stopped", self._handle_agent_session_event),
+            ("agent_session_title_changed", self._handle_agent_session_event)):
             self._app.event(event_type)(_listener_for(handler))
         # Catch-all ack: unacked envelopes count as failures and past 95%/60-min Slack disables
         # Event Subscriptions (ALL inbound). Registered AFTER all named handlers (first match wins).
@@ -3820,6 +3822,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         await self._set_assistant_suggested_prompts(
             metadata["channel_id"], team_id=metadata["team_id"])
 
+    async def _handle_agent_session_event(self, event: dict, body: Optional[dict] = None) -> None:
+        """Ack agent_session_stopped / agent_session_title_changed; never enter the agent loop."""
+        event_type = (event or {}).get("type") or ((body or {}).get("event") or {}).get("type") or ""
+        logger.info("[Slack] agent session lifecycle type=%s", event_type)
+        self._cache_agent_view_context(self._agent_view_event_fields(event or {}, body))
+
     # Reaction names → unicode emoji, so skills matching on ``text`` see the same character
     # whether the user typed it or reacted with it.
     _REACTION_EMOJI_MAP: ClassVar[dict[str, str]] = {
@@ -4471,6 +4479,42 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._reacting_message_ids.add(self._workspace_message_marker(team_id, ts))
         self._evict_oldest_by_ts(self._reacting_message_ids, self._REACTING_MESSAGE_IDS_MAX)
 
+    _HISTORY_ARCHIVE_ROOT = _Path("/Users/nezovskii/slack-archive/lucius")
+
+    def _store_member_history_event(self, event: dict, channel_id: str) -> None:
+        """Persist one inbound message without waking the agent (Lucius live archive)."""
+        try:
+            ts = str(event.get("ts") or "")
+            if not channel_id or not ts:
+                return
+            root = self._HISTORY_ARCHIVE_ROOT
+            live_dir = root / "live"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            record = {
+                "ts": ts,
+                "channel": channel_id,
+                "user": event.get("user"),
+                "text": event.get("text") or "",
+                "thread_ts": event.get("thread_ts"),
+                "type": event.get("type"),
+                "subtype": event.get("subtype"),
+                "bot_id": event.get("bot_id"),
+            }
+            files = event.get("files") or []
+            if files:
+                record["files"] = [
+                    {"id": f.get("id"), "name": f.get("name")}
+                    for f in files if isinstance(f, dict)
+                ]
+            with (live_dir / f"{channel_id}.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.debug("[Slack] history ingest failed channel=%s", channel_id, exc_info=True)
+
     async def _handle_slack_message(self, event: dict, payload: Optional[dict] = None) -> None:
         """Guard around :meth:`_handle_slack_message_impl`: the impl claims the ts early (no second
         turn from a mid-flight unfurl); if THIS call newly claimed it and raises, release the claim
@@ -4651,6 +4695,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if accepted is None:
             return
         event, dedup_team_id, channel_id = accepted
+        self._store_member_history_event(event, channel_id)
         original_text = event.get("text", "")
         # Slack rejects slash commands inside threads, so a leading ``!`` is rewritten to ``/``
         # — only for known gateway commands, so "!nice work" passes through.
