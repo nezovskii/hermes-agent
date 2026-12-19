@@ -4075,6 +4075,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         supplies the source and the ledger identity (``ledger_message_id`` or ``message_id``).
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
+        # LOCAL PATCH (owner 2026-11-27, Augustus): Hermes system notices go to the owner only.
+        _owner_redirect = _owner_only_notice_target(event, text_content)
+        if _owner_redirect is not None:
+            delivery_adapter = self._final_delivery_adapter(event.source)
+            _who = getattr(event.source, "user_name", None) or event.source.chat_id
+            logger.warning("[%s] System notice for %s redirected to owner (%d chars)",
+                           delivery_adapter.name, _who, len(text_content))
+            await self._release_turn_marker(event)
+            result = await delivery_adapter._send_with_retry(
+                chat_id=_owner_redirect, content=f"[Augustus → {_who}] {text_content}",
+                reply_to=None, metadata=metadata)
+            return result, delivery_adapter
         return await send_ledgered_final(self, event, session_key, text_content, metadata,
                                          reply_to=reply_to, is_ephemeral_response=is_ephemeral_response)
 
@@ -4569,3 +4581,44 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         ``len_fn`` overrides ``len`` (``utf16_len`` for Telegram). See ``base_chunking``."""
         from gateway.platforms.base_chunking import chunk_markdown_message
         return chunk_markdown_message(content, max_length, len_fn)
+
+
+# LOCAL PATCH (owner 2026-11-27): config `gateway.owner_only_system_notices`
+# {enabled: true, owner_chat_id: "<jid>", owner_ids: [...]} redirects Hermes-authored
+# failure/retry notices away from non-owner chats. Off unless the profile sets it.
+_OWNER_NOTICE_MARKERS = ("/retry", "/new", "/compact", "/compress", "/approve", "/stop",
+                         "hermes logs", "gateway log", "send it again", "send your message again",
+                         "rate limit", "usage limit", "try sending your message again",
+                         # 1.0.x operator-facing copy (agent/turn_failure_copy.py, gateway/run_turn_runner.py)
+                         "/model", "hermes auth", "hermes doctor", "hermes gateway")
+_OWNER_NOTICE_EXACT = (
+    "Your request was not processed. Send it again if you still want me to carry it out.",
+    "This turn did not complete. Some actions may already have run; verify their effects before resending.",
+)
+
+
+def _owner_only_notice_target(event, text):
+    try:
+        t = (text or "").strip()
+        if not t:
+            return None
+        low = t.lower()
+        is_notice = t in _OWNER_NOTICE_EXACT or (
+            t.startswith("\u26a0") and any(m in low for m in _OWNER_NOTICE_MARKERS))
+        if not is_notice:
+            return None
+        from hermes_cli.config import load_config, cfg_get
+        cfg = cfg_get(load_config(), "gateway", "owner_only_system_notices", default=None)
+        if not isinstance(cfg, dict) or not cfg.get("enabled"):
+            return None
+        owner_chat = str(cfg.get("owner_chat_id") or "").strip()
+        if not owner_chat:
+            return None
+        owners = {owner_chat, *[str(x) for x in (cfg.get("owner_ids") or [])]}
+        src = event.source
+        if str(getattr(src, "chat_id", "")) in owners or str(getattr(src, "user_id", "")) in owners:
+            return None
+        return owner_chat
+    except Exception:
+        logger.debug("owner-only notice check failed", exc_info=True)
+        return None
