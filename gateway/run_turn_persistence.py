@@ -17,7 +17,7 @@ from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, 
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
-from gateway.bot_peer_notices import automatic_notices_allowed
+from gateway.bot_peer_notices import automatic_notices_allowed, is_bot_peer
 from gateway.config import Platform
 from storage_user_copy import error_type_name
 from gateway.media_repair import repair_explicit_computer_use_media_paths
@@ -151,7 +151,7 @@ class GatewayTurnPersistenceMixin:
         # "(empty)" = the model produced no visible content after exhausting all retries. One
         # text with the CLI explainer and the desktop (agent/turn_explainers.py) so the user
         # reads the same words on every surface.
-        if not automatic_notices_allowed(source) and (response == "(empty)" or agent_result.get("failed")):
+        if is_bot_peer(source) and (response == "(empty)" or agent_result.get("failed")):
             # A failed or empty turn's text is runtime failure copy, never the model's answer: a bot
             # peer would take it as a message to answer (#137027).
             response = ""
@@ -188,7 +188,7 @@ class GatewayTurnPersistenceMixin:
             response = strip_trailing_silence_marker(response)
             # A bot peer gets the model's own words only: the runtime's retry hints and "not
             # processed" lines are new inbound messages for its turn loop (#137027).
-            if automatic_notices_allowed(source):
+            if not is_bot_peer(source):
                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
             response = _sanitize_gateway_final_response(source.platform, response)
 
@@ -766,6 +766,8 @@ class GatewayTurnPersistenceMixin:
     ):
         """``_hmwa_deliver_turn_response``, then, for a usage-window refusal, the limit offer: the limit
         sentence is the reply, and the button follows it once it lands."""
+        from gateway.owner_only_notices import owner_chat_for, settle_reply
+        response = settle_reply(event, source, agent_result, response)
         delivered = await self._hmwa_deliver_turn_response(
             event, source, session_entry, session_key, run_generation,
             agent_result, agent_messages, response, footer_line, intentional_silence,
@@ -773,7 +775,7 @@ class GatewayTurnPersistenceMixin:
         if (delivered or agent_result.get("already_sent")) and not intentional_silence:
             self._note_bot_reply(source)
         self._hold_bot_chain_after_failure(source, agent_result)
-        if isinstance(agent_result.get("usage_limit"), dict):
+        if isinstance(agent_result.get("usage_limit"), dict) and owner_chat_for(source) is None:
             self._schedule_usage_limit_offer(event, agent_result["usage_limit"], session_key=session_key,
                                              generation=run_generation)
         return delivered
@@ -962,7 +964,7 @@ class GatewayTurnPersistenceMixin:
         elif status_code == 400:
             status_hint = t("gateway.errors.hint_rejected")
         from gateway.session_results import record_unexecuted_failure
-        if not automatic_notices_allowed(source):
+        if is_bot_peer(source):
             # The failure is recorded for the operator; the bot peer gets no apology to answer (#137027).
             record_unexecuted_failure(t("gateway.errors.generic_failed"))
             return None
@@ -1002,7 +1004,7 @@ class GatewayTurnPersistenceMixin:
         from agent.api_error_summary import ApiErrorSummaryMixin
         from agent.turn_failure_copy import content_policy_copy, provider_label_for
         from gateway.session_results import record_unexecuted_failure
-        if not automatic_notices_allowed(source):
+        if is_bot_peer(source):
             record_unexecuted_failure(t("gateway.errors.generic_failed"))
             return None
         turn_agent = getattr(self._session_state(session_key).turn, "agent", None)

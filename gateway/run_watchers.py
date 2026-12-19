@@ -425,15 +425,16 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
         from gateway.warning_notifications import present_notification
         from gateway.run import _async_profile_runtime_scope
         try:
-            metadata = self._thread_metadata_for_source(source)
-            notice = format_session_stall_notification(idle_seconds)
+            from gateway.owner_only_notices import route
+            chat_id, notice, metadata = route(source, format_session_stall_notification(idle_seconds),
+                                              self._thread_metadata_for_source(source))
             result = None
             async def send_notice():
                 nonlocal result
                 # Bound the send: a wedged adapter transport (network hang, dead websocket) must not
                 # block the watcher pass — siblings would go unevaluated and the watcher stop.
                 result = await asyncio.wait_for(
-                    adapter.send(str(source.chat_id), notice, metadata=metadata),
+                    adapter.send(str(chat_id), notice, metadata=metadata),
                     timeout=_STALL_NOTIFY_SEND_TIMEOUT_SECONDS,
                 )
             async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(source)):

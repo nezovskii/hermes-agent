@@ -2445,7 +2445,11 @@ def run_job(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        # LOCAL PATCH (Augustus): a report that a member reads holds the model's words only. Runtime copy in it
+        # raises here, and the owner gets the failure; the provider switch stays in the log (above).
+        from gateway.owner_only_notices import member_reads_report
+        if (not member_reads_report(job, result) and setup.fallback_notice
+                and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
             # agent-declared failure marker keep their first-line/whole-response contract.

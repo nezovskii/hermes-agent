@@ -570,8 +570,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         sync worker thread; hop onto the gateway loop. Fired-once latch lives on the cached agent."""
         from gateway.run import render_notice_line
         from gateway.warning_notifications import is_diagnostic_notice, render_notification
-        from gateway.bot_peer_notices import automatic_notices_allowed
-        if self._ctx.mute_notification_reply or not self._status_live() or not automatic_notices_allowed(self._ctx.source):
+        from gateway.bot_peer_notices import is_bot_peer
+        if self._ctx.mute_notification_reply or not self._status_live() or is_bot_peer(self._ctx.source):
             return
         # A usage-window limit line repeats the turn's own reply, which carries the sentence and the
         # switch button (a chat message cannot be cleared, so it would only pile up). The 90% heads-up
@@ -957,6 +957,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.approval_actor import request_audience_line
         ctx = self._ctx
         adapter = ctx._status_adapter
+        from gateway.owner_only_notices import approval_refusal, owner_chat_for
+        if owner_chat_for(getattr(ctx, "source", None)) is not None:  # LOCAL PATCH: not shown there, so refused at once
+            chat_id, text, metadata = approval_refusal(ctx.source, approval_data)
+            self._schedule(adapter.send(chat_id, text, metadata=metadata), "Approval refusal notice scheduling error")
+            raise _ExecApprovalDeclined("a member chat gets no approval request")
         # Slack's assistant_threads_setStatus disables the compose box, so the user can't type
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
         # in approve/deny.

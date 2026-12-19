@@ -19,6 +19,7 @@ from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
 from gateway.outbound.targets import unknown_platform_error
+from gateway.owner_only_notices import failure_target
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
 
@@ -997,6 +998,8 @@ def _resolve_delivery_targets(
                 skipped.append(error)
             if not target:
                 continue
+            if for_failure:
+                target = failure_target(target)
             key = (target["platform"].lower(), str(target["chat_id"]), target.get("thread_id"))
             kept = seen.get(key)
             if kept is None:

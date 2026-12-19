@@ -228,6 +228,9 @@ class MessageEvent:
     # (``base_delivery_ledger.reply_is_private``); None asks the adapter. An init field, so a copy
     # (``dataclasses.replace``) keeps it.
     _reply_private: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
+    # LOCAL PATCH: the finished turn's verdict on its reply (``gateway/owner_only_notices.py``): True =
+    # runtime copy, False = the model's own words, None = no turn judged it.
+    _runtime_notice: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
     # Restart recovery skips this turn (``GatewayBusySessionMixin._rotate_durable_active_turn``).
     _no_restart_resume: bool = field(default=False, init=False, repr=False, compare=False)
     _interrupt_accepted: bool = field(default=False, init=False, repr=False, compare=False)

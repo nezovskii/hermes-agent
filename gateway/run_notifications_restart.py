@@ -120,8 +120,10 @@ class GatewayRestartNoticeMixin:
             for field in ("user_id", "scope_id"):
                 if data.get(field):
                     metadata[field] = str(data[field])
+        from gateway.owner_only_notices import route_chat
+        shown_in, text, metadata = route_chat(platform, str(chat_id), t("gateway.startup.restarted"), metadata)
         result = await transport.send(
-            platform, str(chat_id), t("gateway.startup.restarted"),
+            platform, shown_in, text,
             metadata=_non_conversational_metadata(metadata, platform=platform),
         )
         # adapter.send() catches provider errors (e.g. "Chat not found") and returns

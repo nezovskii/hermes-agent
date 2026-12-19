@@ -2858,6 +2858,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """
         if not self.warning_notifications_enabled(logical_platform, chat_id=chat_id, metadata=metadata):
             return None
+        from gateway.owner_only_notices import route_chat
+        shown_in, content, metadata = route_chat(self.platform, chat_id, content, metadata)
+        if shown_in != chat_id:  # LOCAL PATCH: the owner reads it, this chat does not
+            await self.send(shown_in, content, metadata=metadata)
+            return None
         return await self.send(chat_id, content, reply_to=reply_to, metadata=metadata)
 
     async def emit_media_warning(
@@ -2885,7 +2890,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         For payloads that combine a requested result (caption, answer) with an automatic
         diagnostic. The requested part must be present in BOTH variants; never hide it.
         """
-        if self.warning_notifications_enabled(logical_platform, chat_id=chat_id, metadata=metadata):
+        from gateway.owner_only_notices import owner_chat_for_chat
+        member_chat = chat_id is not None and owner_chat_for_chat(self.platform, chat_id) is not None
+        if not member_chat and self.warning_notifications_enabled(logical_platform, chat_id=chat_id, metadata=metadata):
             return visible
         return hidden
 
@@ -3349,6 +3356,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         text, eph_ttl = self._unwrap_ephemeral(response)
         if not text:
             return
+        from gateway.owner_only_notices import notice_owner, send_to_owner
+        if notice_owner(event, text) is not None:  # LOCAL PATCH: runtime copy, not a reply
+            await send_to_owner(self, event.source, text)
+            return
         if log_cmd is not None:
             logger.info("[%s] Sending command '/%s' response (%d chars) to %s", self.name, log_cmd, len(text), event.source.chat_id)
         result = await self._send_with_retry(chat_id=event.source.chat_id, content=text, reply_to=_reply_anchor_for_event(event), metadata=_mark_notify_metadata(thread_meta))
@@ -3487,9 +3498,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     return result
                 logger.error("[%s] Failed to deliver response after %d retries: %s", self.name, max_retries, error_str)
                 # Not a diagnostic: the requested result itself was lost and this is its only signal.
-                notice = t("gateway.notify.delivery_failed_retry")
+                from gateway.owner_only_notices import route_chat
+                shown_in, notice, notice_metadata = route_chat(
+                    self.platform, chat_id, t("gateway.notify.delivery_failed_retry"), metadata)
                 try:
-                    await _send(notice)
+                    await (_send(notice) if shown_in == chat_id else
+                           self.send(shown_in, notice, metadata=notice_metadata))
                 except Exception as notify_err:
                     logger.debug("[%s] Could not send delivery-failure notice: %s", self.name, notify_err)
                 return result
@@ -3934,9 +3948,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                         text_content: str, media_files: list) -> bool:
         """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts; skipped when streaming
         TTS already delivered audio this turn or the reply carries audio (an image or a file still speaks)."""
+        from gateway.owner_only_notices import notice_owner
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
             self._should_auto_tts_for_chat(event.source.chat_id) and event.message_type == MessageType.VOICE
+            and notice_owner(event, text_content) is None
             and text_content and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
             and not event.voice_reply_consumed
             and not self._streaming_tts_turn_completed(session_key, generation, event=event))
@@ -4053,6 +4069,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         supplies the source and the ledger identity (``ledger_message_id`` or ``message_id``).
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
+        from gateway.owner_only_notices import notice_owner, send_to_owner
+        if notice_owner(event, text_content) is not None:  # LOCAL PATCH: runtime copy, not a reply
+            delivery_adapter = self._final_delivery_adapter(event.source)
+            await self._release_turn_marker(event)  # this chat is owed nothing: its queue goes on now
+            return await send_to_owner(delivery_adapter, event.source, text_content), delivery_adapter
         return await send_ledgered_final(self, event, session_key, text_content, metadata,
                                          reply_to=reply_to, is_ephemeral_response=is_ephemeral_response)
 
@@ -4098,7 +4119,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     logical_platform=event.source.platform, chat_id=event.source.chat_id, metadata=_thread_metadata)
             if content is None or not sender_may_see_activity(self, event):  # a failure before admission
                 return _thread_metadata  # never answers a sender the gate would drop
-            await self.send(chat_id=event.source.chat_id, content=content, metadata=_thread_metadata)
+            from gateway.owner_only_notices import route
+            chat_id, content, metadata = route(event.source, content, _thread_metadata)
+            await self.send(chat_id=chat_id, content=content, metadata=metadata)
         except Exception as notify_err:
             logger.error(
                 "[%s] Failed to send error notification to user: %s", self.name, notify_err, exc_info=True)

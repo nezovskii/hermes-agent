@@ -603,7 +603,8 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         """False when voice_mode is off for this chat, the response is empty/an error, the agent
         already called text_to_speech this turn, or voice input + base adapter auto-TTS handled it
         — UNLESS streaming consumed the response (already_sent): then the runner must do it."""
-        if not response or response.startswith("Error:"):
+        from gateway.owner_only_notices import notice_owner
+        if not response or response.startswith("Error:") or notice_owner(event, response) is not None:
             return False
         if not self._reply_will_be_spoken(event.source, event.message_type):
             return False

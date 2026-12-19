@@ -109,9 +109,11 @@ def start_cold_refine(runner, source, session_key, session_id, history, focus, *
     route before the review spawns: a refusal is the future's exception, and nothing starts."""
     from agent.async_utils import safe_schedule_threadsafe
     from agent.memory_provider import spawn_context_thread
+    from gateway.owner_only_notices import owner_chat_for
     from gateway.run import _interim_metadata, _non_conversational_metadata
     loop = asyncio.get_running_loop()
-    adapter = runner._delivery_adapter_for(source)
+    # LOCAL PATCH: a member chat gets no review summary, as on the resident path
+    adapter = runner._delivery_adapter_for(source) if owner_chat_for(source) is None else None
     metadata = _interim_metadata(_non_conversational_metadata(
         runner._thread_metadata_for_source(source), platform=source.platform))
     started = concurrent.futures.Future()

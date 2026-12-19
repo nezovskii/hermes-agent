@@ -1793,10 +1793,12 @@ class GatewayInboundMixin(
         expanded, refusal = await inbound_references(self, source, session_key, message_text)
         if refusal is None:
             return expanded
-        from gateway.bot_peer_notices import automatic_notices_allowed
-        _adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
+        from gateway.bot_peer_notices import is_bot_peer
+        from gateway.owner_only_notices import route
+        _adapter = None if is_bot_peer(source) else self._delivery_adapter_for(source)
         if _adapter:
-            await _adapter.send(source.chat_id, refusal, metadata=self._thread_metadata_for_source(source))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            chat_id, refusal, metadata = route(source, refusal, self._thread_metadata_for_source(source))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            await _adapter.send(chat_id, refusal, metadata=metadata)
         return None
 
     async def _prepare_inbound_message_text(

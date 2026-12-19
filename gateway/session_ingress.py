@@ -93,6 +93,8 @@ async def admit_message(authority, event):
     authority.native_waiters.add(receipt.admission_id)
     waiter = authority.waiters.setdefault(receipt.admission_id, asyncio.get_running_loop().create_future())
     adopters = _marker_adopters(authority)
+    senders = _registry(authority, 'reply_senders')  # LOCAL PATCH: takes the turn's verdict on its reply
+    senders[receipt.admission_id] = event
     if getattr(event, '_turn_marker_handoff', False):
         # The adapter lifecycle that sends this reply releases the turn's crash marker only once
         # the reply is in the delivery ledger; the drain hands its marker to this event.
@@ -109,6 +111,8 @@ async def admit_message(authority, event):
             del authority.waiters[receipt.admission_id]
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+        if senders.get(receipt.admission_id) is event:
+            del senders[receipt.admission_id]
         return None if status == 'terminal' else await _redelivered_unknown(authority, admissions, receipt, row)
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
@@ -126,6 +130,8 @@ async def admit_message(authority, event):
     finally:
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+        if senders.get(receipt.admission_id) is event:
+            del senders[receipt.admission_id]
 
 
 def _marker_adopters(authority):
@@ -145,6 +151,7 @@ async def _hand_over_turn_marker(authority, admission_id, event):
 
     The adopter also takes the turn's run generation: it runs this turn's post-delivery callbacks
     after its send, and the executed ``event`` is a restored copy, never the adopter itself."""
+    _hand_back_verdict(event, _registry(authority, 'reply_senders').get(admission_id))
     adopter = _marker_adopters(authority).get(admission_id)
     if adopter is not None:
         _move_marker(event, adopter)
@@ -156,6 +163,14 @@ async def _hand_over_turn_marker(authority, admission_id, event):
         _held_markers(authority)[admission_id] = event
         return
     await _release_turn_marker(authority, event)
+
+
+def _hand_back_verdict(event, sender):
+    """LOCAL PATCH (``gateway/owner_only_notices.py``): the turn's verdict on its reply goes to the event the
+    adapter sends from: the waiting one, or the one a plugin rewrote into it (which adopts no marker)."""
+    while sender is not None:
+        sender._runtime_notice = getattr(event, '_runtime_notice', None)
+        sender = getattr(sender, '_rewritten_from', None)
 
 
 def _hand_back_delivery_choice(event, adopter):
@@ -626,6 +641,7 @@ async def deliver_settled(authority, admission_id):
         authority.native_waiters.discard(admission_id)
         _hand_back_post_delivery(authority, admission_id)
         authority.pending_deliveries.pop(admission_id)
+        _hand_back_verdict(delivery[1], _registry(authority, 'reply_senders').get(admission_id))
         adopter = _marker_adopters(authority).get(admission_id)
         if adopter is not None:
             _hand_back_delivery_choice(delivery[1], adopter)
@@ -726,6 +742,7 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             _move_marker(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
+            _hand_back_verdict(event, delivery_event)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)
         except Exception as exc:
             if not accepted.done():

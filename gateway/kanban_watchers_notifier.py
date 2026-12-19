@@ -703,7 +703,9 @@ class _KanbanNotification:
         _send_res = None
         async def send_ping():
             nonlocal _send_res
-            _send_res = await adapter.send(sub["chat_id"], msg, metadata=metadata)
+            from gateway.owner_only_notices import route_chat
+            chat_id, text, sent_with = route_chat(self.platform_str, sub["chat_id"], msg, metadata)
+            _send_res = await adapter.send(chat_id, text, metadata=sent_with)
         if not await present_notification(send_ping, platform=self.platform_str, diagnostic=diagnostic_event(ev)):
             return False
         # SendResult(success=False) without an exception is a FAILED delivery

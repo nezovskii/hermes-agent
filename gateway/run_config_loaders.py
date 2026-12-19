@@ -85,7 +85,10 @@ def streaming_config_for_source(runner, source):
     same loader as the launch one: ``gateway.streaming`` and gateway.json fallbacks included); the
     launch profile, and a profile whose config is not cached, keep ``runner.config``."""
     from gateway.config import StreamingConfig
+    from gateway.owner_only_notices import owner_chat_for
     from gateway.session_identity import identity_of
+    if owner_chat_for(source) is not None:  # LOCAL PATCH: a preview is edited before the turn is judged
+        return StreamingConfig()
     config = getattr(runner, "config", None)
     if getattr(config, "multiplex_profiles", False) is True and source is not None:
         identity = identity_of(source)

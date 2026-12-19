@@ -494,7 +494,8 @@ def undo_button_shown() -> bool:
 
 def undo_line(job: dict[str, Any]) -> str:
     line = f"Scheduled \"{job['name']}\" ({approval_when(job)})."
-    if undo_button_shown():
+    from gateway.owner_only_notices import asked_in_a_member_chat
+    if undo_button_shown() or asked_in_a_member_chat():  # LOCAL PATCH: a member may not run /cron
         return line
     from cron.session_notes import remember_undo  # health: allow PLC0415 -- cron.jobs loads at first use
     remember_undo(job["id"], str(getattr(get_active_subagent_parent(), "session_id", "") or ""))

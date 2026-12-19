@@ -961,7 +961,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """``adapter.send`` whose failure is debug-logged as ``fmt % (platform, chat, error)`` — ``fail_fmt``
         for success=False, ``raise_fmt`` (default ``fail_fmt``) for a raise; True only on a delivered send.
         Every shutdown notice races live turns, so it always carries the interim marker (#98432)."""
+        from gateway.owner_only_notices import owner_chat_for_chat
         from gateway.run import _interim_metadata
+        if owner_chat_for_chat(platform_str, chat_id) is not None:  # LOCAL PATCH: the owner's home chat gets it
+            return False
         kw["metadata"] = _interim_metadata(kw.get("metadata"))
         try:
             result = await adapter.send(chat_id, msg, **kw)

@@ -15,8 +15,11 @@ async def send_restart_ack(runner, adapter, event, ack: str) -> bool:
     """Send ``ack`` to the requester now and wait for the platform's answer; False = not delivered
     (the caller then returns it through the ordinary reply path). Uses the ordinary command reply's
     anchor and routing metadata (Slack workspace, Telegram topic lane, notify)."""
+    from gateway.owner_only_notices import owner_chat_for
     if adapter is None or adapter.platform is Platform.LOCAL:
         return False  # a LOCAL send is a no-op: the viewer reads the RETURNED reply (final_response)
+    if owner_chat_for(event.source) is not None:
+        return False  # LOCAL PATCH: the reply path sends it to the owner, not to the members
     metadata = _mark_notify_metadata(runner._reply_metadata(event))
     try:
         result = await asyncio.wait_for(adapter.send(

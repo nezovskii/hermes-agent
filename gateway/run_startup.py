@@ -530,6 +530,8 @@ class GatewayStartupMixin:
             adapter = await resolve_obligation_adapter(self, row, relay_adapter=relay_adapter)
             if adapter is None:
                 continue
+            from gateway.owner_only_notices import recovered_row
+            row = recovered_row(row)
             content = row["content"]
             if row.get("needs_marker"):
                 content = row.get("marker", RECOVERED_MARKER) + content

@@ -206,10 +206,14 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _deliver_platform_notice(self, source, content: str) -> None:
         """Deliver a setup/operational notice using platform-specific privacy rules."""
-        from gateway.bot_peer_notices import automatic_notices_allowed
+        from gateway.bot_peer_notices import is_bot_peer
+        from gateway.owner_only_notices import owner_chat_for, send_to_owner
         from gateway.run import _is_slack_ignored_channel
-        adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
+        adapter = None if is_bot_peer(source) else self._delivery_adapter_for(source)
         if not adapter:
+            return
+        if owner_chat_for(source) is not None:
+            await send_to_owner(adapter, source, content)
             return
         config = getattr(self, "config", None)
         chat_id = getattr(source, "chat_id", None)
@@ -410,6 +414,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         turn's private-reply verdict: a synthetic event has no reply owner of its own."""
         event = MessageEvent(text="", source=source, ledger_message_id=inbound_message_id)
         event._reply_private = bool(session_key) and self._running_turn_reply_is_private(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        event._runtime_notice = False  # runtime copy never gets here (``settle_queued_reply``)
         return event
 
     async def _send_queued_final_text(
@@ -480,8 +485,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _send_home_channel_message(self, platform, home, transport, message: str, failure_fmt: str) -> bool:
         """Best-effort send to one home channel; True on success, failures logged with ``failure_fmt``."""
+        from gateway.owner_only_notices import route_chat
         from gateway.run import _non_conversational_metadata
         try:
+            chat_id, message, _metadata = route_chat(platform, str(home.chat_id), message)
             metadata = self._thread_metadata_for_target(platform, home.chat_id, home.thread_id, adapter=transport.adapter)
             if transport.is_relay:
                 metadata = dict(metadata or {})
@@ -491,9 +498,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     metadata["scope_id"] = home.scope_id
             send_metadata = _non_conversational_metadata(metadata, platform=platform)
             if send_metadata is not None or transport.is_relay:
-                result = await transport.send(platform, str(home.chat_id), message, metadata=send_metadata)
+                result = await transport.send(platform, chat_id, message, metadata=send_metadata)
             else:
-                result = await transport.adapter.send(str(home.chat_id), message)
+                result = await transport.adapter.send(chat_id, message)
             if _send_failed(result):
                 logger.warning(failure_fmt, platform.value, home.chat_id, _send_error(result))
                 return False
@@ -1760,6 +1767,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         if adapter and chat_id:
             with _log_suppressed(logging.ERROR, "Watcher delivery error: %s"):
                 send_meta = {"thread_id": thread_id} if thread_id else None
+                from gateway.owner_only_notices import route_chat
+                chat_id, message_text, send_meta = route_chat(platform_name, chat_id, message_text, send_meta)
                 await adapter.send(
                     chat_id, message_text, metadata=_non_conversational_metadata(send_meta, platform=platform_name),
                 )

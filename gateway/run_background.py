@@ -172,9 +172,9 @@ class GatewayBackgroundMixin:
         except Exception:
             logger.exception("Background task %s failed", task_id)
             # Automatic failure diagnostic (the task produced no requested result to deliver).
-            from gateway.bot_peer_notices import automatic_notices_allowed
+            from gateway.bot_peer_notices import is_bot_peer
             with suppress(Exception):
-                if automatic_notices_allowed(source):
+                if not is_bot_peer(source):
                     await adapter.emit_warning(
                         source.chat_id,
                         t("gateway.background.failed", preview=_bg_prompt_preview(prompt)),

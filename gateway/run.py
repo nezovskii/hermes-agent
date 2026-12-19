@@ -108,6 +108,7 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"|stream\s+(?:drop|drop\s+mid\s+tool-call).+retry\s+\d"
     r"|stale\s+connections\s+from\s+a\s+previous\s+provider\s+issue"
     rf"|{re.escape(COMPACTION_DONE_STATUS)}|{re.escape(COMPRESSION_REFUSED_WOULD_GROW_WARNING)}"
+    r"|retry\s+(?:repaired|exhausted|stopped):\s"  # LOCAL PATCH: agent/turn_retry_receipt.describe
     r")",
     re.IGNORECASE | re.DOTALL)
 
