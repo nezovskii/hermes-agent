@@ -177,6 +177,14 @@ class SubdirectoryHintTracker:
         # symlinks/hardlinks/copies is never re-sent. Seeded with the CWD hint
         # file prompt_builder already loaded.
         self._loaded_digests: set[str] = set()
+        # Fork patch (carried from 9d9cf8a2b1): a gateway worker must reach the model even when
+        # its working directory sits on a slow or wedged filesystem. prompt_builder already loaded
+        # the startup context; this digest only prevents a later duplicate hint.
+        if os.environ.get("_HERMES_GATEWAY") != "1":
+            self._seed_working_dir_digest()
+
+    def _seed_working_dir_digest(self) -> None:
+        """Record the CWD hint file's digest so the same content is never re-injected."""
         found = _first_hint_file(self.working_dir)
         if found and found[1]:
             self._loaded_digests.add(_digest(found[1]))
