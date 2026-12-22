@@ -18,8 +18,9 @@ import json, os, socket, sys
 runtime = sys.argv[1]
 exit_on_shutdown = sys.argv[2] == "1"
 reject_shutdowns = int(sys.argv[3])
-sock_path = os.path.join(runtime, "bu.sock")
-pid_path = os.path.join(runtime, "bu.pid")
+stem = sys.argv[4] if len(sys.argv) > 4 else "bu"
+sock_path = os.path.join(runtime, stem + ".sock")
+pid_path = os.path.join(runtime, stem + ".pid")
 requests_path = os.path.join(runtime, "requests.jsonl")
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(sock_path)
@@ -50,17 +51,19 @@ while True:
 
 
 class _HarnessChild:
-    def __init__(self, runtime_dir: Path, *, exit_on_shutdown: bool = True, reject_shutdowns: int = 0):
+    def __init__(self, runtime_dir: Path, *, exit_on_shutdown: bool = True, reject_shutdowns: int = 0,
+                 stem: str = "bu"):
         self.runtime_dir = runtime_dir
+        self.stem = stem
         self.requests_path = runtime_dir / "requests.jsonl"
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", _HARNESS_PROGRAM, str(runtime_dir), "1" if exit_on_shutdown else "0", str(reject_shutdowns)],
+            [sys.executable, "-c", _HARNESS_PROGRAM, str(runtime_dir), "1" if exit_on_shutdown else "0", str(reject_shutdowns), stem],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
         deadline = time.monotonic() + 2
-        while not (runtime_dir / "bu.sock").exists():
+        while not (runtime_dir / f"{stem}.sock").exists():
             if self.proc.poll() is not None or time.monotonic() >= deadline:
                 stderr = self.proc.stderr.read() if self.proc.stderr else ""
                 raise RuntimeError(f"test harness did not become ready: {stderr}")
@@ -81,7 +84,7 @@ class _HarnessChild:
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 client.settimeout(1)
-                client.connect(str(self.runtime_dir / "bu.sock"))
+                client.connect(str(self.runtime_dir / f"{self.stem}.sock"))
                 client.sendall(b'{"meta":"test_stop"}\n')
                 client.recv(65536)
             finally:
@@ -225,3 +228,97 @@ def test_missing_harness_releases_lease_without_process_kill(caplog):
     assert not (lease.runtime_dir / "bu.pid").exists()
     replacement, error = lifecycle.acquire_task_session("task-next", "owned-missing")
     assert error is None and replacement is not None
+
+
+def test_named_harness_endpoints_are_shut_down_and_verified():
+    """Hermes 1.0.8 harness: endpoints are ``bu-<BU_NAME>.*`` even in an isolated runtime dir."""
+    lease, error = lifecycle.acquire_task_session("task-named", "r7k2")
+    assert error is None and lease is not None
+    harness = _HarnessChild(lease.runtime_dir, stem="bu-r7k2")
+
+    lifecycle.release_call(lease)
+    lifecycle.release_task_sessions("task-named")
+    harness.reap()
+
+    assert harness.proc.returncode == 0
+    assert harness.requests == [{"meta": "ping"}, {"meta": "shutdown"}]
+    assert not (lease.runtime_dir / "bu-r7k2.sock").exists()
+    assert not (lease.runtime_dir / "bu-r7k2.pid").exists()
+    replacement, error = lifecycle.acquire_task_session("task-next-named", "r7k2")
+    assert error is None and replacement is not None
+
+
+def test_plain_and_sidecar_daemons_of_one_task_are_both_shut_down():
+    lease, error = lifecycle.acquire_task_session("task-two", "s1")
+    assert error is None and lease is not None
+    plain = _HarnessChild(lease.runtime_dir, stem="bu-s1")
+    plain.requests_path = lease.runtime_dir / "requests.jsonl"
+    sidecar = _HarnessChild(lease.runtime_dir, stem="bu-_local_s1")
+
+    lifecycle.release_call(lease)
+    lifecycle.release_task_sessions("task-two")
+
+    # Assert the production shutdown before any test-only cleanup.
+    assert plain.proc.wait(timeout=5) == 0 and sidecar.proc.wait(timeout=5) == 0
+    assert plain.requests == [{"meta": "ping"}, {"meta": "shutdown"}] * 2
+    assert lifecycle._endpoints(lease) == []
+    replacement, error = lifecycle.acquire_task_session("task-after-two", "s1")
+    assert error is None and replacement is not None
+
+
+def test_a_failing_daemon_does_not_block_its_sibling_and_keeps_ownership(monkeypatch):
+    monkeypatch.setattr(lifecycle, "_MAX_SHUTDOWN_ATTEMPTS", 1)
+    lease, error = lifecycle.acquire_task_session("task-mixed", "s3")
+    assert error is None and lease is not None
+    stubborn = _HarnessChild(lease.runtime_dir, stem="bu-_local_s3", reject_shutdowns=99)
+    plain = _HarnessChild(lease.runtime_dir, stem="bu-s3")
+    try:
+        lifecycle.release_call(lease)
+        lifecycle.release_task_sessions("task-mixed")
+        assert plain.proc.wait(timeout=5) == 0          # the sibling was still shut down
+        assert stubborn.proc.poll() is None             # the stubborn one is alive ...
+        blocked, error = lifecycle.acquire_task_session("task-other", "s3")
+        assert blocked is None and error                # ... so ownership is retained
+    finally:
+        stubborn.reap()
+
+
+def test_a_daemon_that_drops_its_files_but_keeps_running_is_not_released(monkeypatch):
+    lease, error = lifecycle.acquire_task_session("task-zombie", "s4")
+    assert error is None and lease is not None
+    lease.observed_pids.add(os.getpid())                # a live process this lease asked to shut down
+    with pytest.raises(RuntimeError, match="process still running"):
+        lifecycle._shutdown(lease)
+    lease.observed_pids.clear()
+
+
+def test_json_pid_record_of_the_bundled_harness_is_understood(tmp_path):
+    record = tmp_path / "bu-x.pid"
+    record.write_text('{"pid":4242,"started":"abc"}')
+    assert lifecycle._read_pid(record) == 4242
+    record.write_text("4243\n")
+    assert lifecycle._read_pid(record) == 4243
+    record.write_text("{}")
+    with pytest.raises(RuntimeError, match="pid record is invalid"):
+        lifecycle._read_pid(record)
+
+
+def test_unlistable_runtime_dir_keeps_ownership(monkeypatch):
+    lease, error = lifecycle.acquire_task_session("task-locked", "s2")
+    assert error is None and lease is not None
+
+    def denied(self):
+        raise PermissionError("listing denied")
+    monkeypatch.setattr(Path, "iterdir", denied)
+    with pytest.raises(PermissionError):
+        lifecycle._shutdown(lease)
+
+
+@pytest.mark.parametrize("session", ["r7k2", "a" * 20, "b" * 64])
+def test_runtime_dir_leaves_room_for_the_named_socket(monkeypatch, tmp_path, session):
+    monkeypatch.undo()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ("d" * 60) / "hermes"))
+    path = lifecycle._runtime_dir("task", session)
+    name = min(64, len("_local_" + session))
+    assert len(os.fsencode(os.path.realpath(str(path)))) + 1 + len("bu-.sock") + name <= 103
+    assert path.parent.name == f"hbu-{os.getuid()}"

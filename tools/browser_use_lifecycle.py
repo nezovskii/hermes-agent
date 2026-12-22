@@ -17,7 +17,7 @@ import socket
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -42,6 +42,8 @@ class _TaskSessionLease:
     finishing: bool = False
     shutdown_attempts: int = 0
     last_shutdown_error: Optional[str] = None
+    # PIDs of daemons this lease asked to shut down; ownership is kept until each is verified gone.
+    observed_pids: set = field(default_factory=set)
 
 
 _lock = threading.RLock()
@@ -49,14 +51,79 @@ _leases: dict[tuple[str, str], _TaskSessionLease] = {}
 _session_owners: dict[str, str] = {}
 
 
+_SUN_PATH_MAX = 103  # macOS sun_path is 104 bytes with the NUL; Linux allows 107
+
+
+def _endpoint_name_bytes(session: str) -> int:
+    """Longest ``bu-<BU_NAME>.sock`` the harness can bind for this session: the hybrid sidecar
+    prefixes the session with ``_local_``, and a daemon name is at most 64 characters."""
+    return len("bu-.sock") + min(64, len(os.fsencode("_local_" + session)))
+
+
+def _fits_socket_limit(directory: Path, session: str) -> bool:
+    # The harness resolves the runtime dir before binding, so measure the real path.
+    return len(os.fsencode(os.path.realpath(str(directory)))) + 1 + _endpoint_name_bytes(session) <= _SUN_PATH_MAX
+
+
 def _runtime_dir(task_id: str, session: str) -> Path:
-    digest = hashlib.sha256(f"{task_id}\0{session}".encode()).hexdigest()[:24]
-    home_path = Path(get_hermes_home()) / "cache" / "browser-use" / "task-runtime" / digest
-    # AF_UNIX has a short platform-dependent pathname limit. A deeply nested
-    # test/profile home can exceed it even though the runtime itself is safe.
-    if len(os.fsencode(str(home_path / "bu.sock"))) < 100:
+    digest = hashlib.sha256(f"{task_id}\0{session}".encode()).hexdigest()
+    home_path = Path(get_hermes_home()) / "cache" / "browser-use" / "task-runtime" / digest[:24]
+    # AF_UNIX has a short pathname limit and the harness binds ``<runtime dir>/bu-<BU_NAME>.sock``,
+    # so a profile home is usually too deep. Fall back to a short per-user directory.
+    # Windows: the harness serves over loopback TCP, so there is no socket path budget.
+    if os.name == "nt" or _fits_socket_limit(home_path, session):
         return home_path
-    return Path(tempfile.gettempdir()) / f"hermes-bu-{os.getuid()}" / digest
+    base = Path("/tmp") if os.path.isdir("/tmp") else Path(tempfile.gettempdir())
+    candidate = base / f"hbu-{os.getuid()}" / digest[:16]
+    if not _fits_socket_limit(candidate, session):
+        candidate = base / f"hbu-{os.getuid()}" / digest[:8]
+    return candidate  # if even this is too long, the harness names the limit in its own error
+
+
+def _is_private_dir(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    import stat as _stat
+    return _stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def _endpoints(lease: _TaskSessionLease) -> list[tuple[Path, Path]]:
+    """``(pid record, socket)`` of every harness daemon in the task's private runtime dir.
+
+    The vendor harness names them ``bu-<BU_NAME>.*`` (older harnesses used bare ``bu.*`` in an
+    isolated runtime dir). A task that used both the plain and the hybrid-sidecar route owns two
+    daemons. A runtime dir that cannot be listed is NOT treated as empty: the error propagates,
+    so ownership is retained."""
+    stems = set()
+    try:
+        entries = list(lease.runtime_dir.iterdir())
+    except FileNotFoundError:
+        return []  # the runtime dir was never created: no daemon was started
+    for entry in entries:
+        name = entry.name
+        if name.endswith((".pid", ".sock")) and (name.startswith("bu-") or name in ("bu.pid", "bu.sock")):
+            stems.add(name.rsplit(".", 1)[0])
+    return [(lease.runtime_dir / f"{stem}.pid", lease.runtime_dir / f"{stem}.sock") for stem in sorted(stems)]
+
+
+def _read_pid(pid_path: Path) -> int:
+    """PID from the harness record: JSON ``{"pid": ..., "started": ...}`` or a bare integer."""
+    raw = pid_path.read_text(encoding="utf-8").strip()
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = raw.split()[0] if raw.split() else ""
+    if isinstance(value, dict):
+        value = value.get("pid")
+    try:
+        pid = int(value)
+    except (TypeError, ValueError):
+        raise RuntimeError("Browser Use harness pid record is invalid") from None
+    if pid <= 0:
+        raise RuntimeError("Browser Use harness pid record is invalid")
+    return pid
 
 
 def _receipt_path(lease: _TaskSessionLease) -> Path:
@@ -65,6 +132,10 @@ def _receipt_path(lease: _TaskSessionLease) -> Path:
 
 def _write_release_receipt(lease: _TaskSessionLease, state: str, error: Optional[str] = None) -> None:
     """Persist release evidence without changing any vendor IPC artifact."""
+    try:
+        endpoints = _endpoints(lease)
+    except OSError:
+        endpoints = []
     payload = {
         "state": state,
         "task_id": lease.task_id,
@@ -72,8 +143,9 @@ def _write_release_receipt(lease: _TaskSessionLease, state: str, error: Optional
         "attempts": lease.shutdown_attempts,
         "error": error,
         "recorded_at": time.time(),
-        "pid_path": str(lease.runtime_dir / "bu.pid"),
-        "socket_path": str(lease.runtime_dir / "bu.sock"),
+        "pid_path": str(endpoints[0][0]) if endpoints else None,
+        "socket_path": str(endpoints[0][1]) if endpoints else None,
+        "endpoints": [[str(pid), str(sock)] for pid, sock in endpoints],
     }
     try:
         lease.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -109,9 +181,18 @@ def acquire_task_session(task_id: Optional[str], session: str) -> tuple[Optional
         if lease is None:
             runtime_dir = _runtime_dir(*key)
             try:
+                if runtime_dir.parent.name.startswith("hbu-"):
+                    parent = runtime_dir.parent
+                    parent.mkdir(mode=0o700, exist_ok=True)
+                    info = os.lstat(parent)
+                    if info.st_uid == os.getuid() and not parent.is_symlink() and info.st_mode & 0o077:
+                        os.chmod(parent, 0o700)  # our own directory left open by an older build
                 runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 if runtime_dir.is_symlink() or not runtime_dir.is_dir():
                     return None, "task Browser Use runtime directory is not a safe directory"
+                if runtime_dir.parent.name.startswith("hbu-") and not (
+                        _is_private_dir(runtime_dir.parent) and _is_private_dir(runtime_dir)):
+                    return None, "task Browser Use runtime directory is not private to this user"
             except OSError as exc:
                 return None, f"could not prepare task Browser Use runtime: {exc}"
             lease = _TaskSessionLease(task_id=key[0], session=session, runtime_dir=runtime_dir)
@@ -192,10 +273,8 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
-def _wait_for_daemon_exit(lease: _TaskSessionLease, expected_pid: int) -> None:
+def _wait_for_daemon_exit(lease: _TaskSessionLease, expected_pid: int, pid_path: Path, socket_path: Path) -> None:
     """Require the vendor daemon to remove its endpoint, pid record, and process."""
-    pid_path = lease.runtime_dir / "bu.pid"
-    socket_path = lease.runtime_dir / "bu.sock"
     deadline = time.monotonic() + _SHUTDOWN_EXIT_TIMEOUT_S
     while time.monotonic() < deadline:
         if not socket_path.exists() and not pid_path.exists() and not _pid_is_alive(expected_pid):
@@ -213,8 +292,23 @@ def _wait_for_daemon_exit(lease: _TaskSessionLease, expected_pid: int) -> None:
 
 def _shutdown(lease: _TaskSessionLease) -> None:
     """Use only vendor IPC. Never signal a process, scan runtimes, or remove vendor files."""
-    pid_path = lease.runtime_dir / "bu.pid"
-    socket_path = lease.runtime_dir / "bu.sock"
+    failures = []
+    # Try every daemon: one that keeps failing must not stop its siblings from being shut down.
+    for pid_path, socket_path in _endpoints(lease):
+        try:
+            _shutdown_daemon(lease, pid_path, socket_path)
+        except Exception as exc:
+            failures.append(f"{pid_path.stem}: {exc}")
+    # A daemon may remove its endpoint files and still be running. Its PID was recorded before the
+    # shutdown request, so the lease is not released until that process is verified gone.
+    lease.observed_pids = {pid for pid in lease.observed_pids if _pid_is_alive(pid)}
+    if lease.observed_pids:
+        failures.append("process still running: " + ", ".join(str(pid) for pid in sorted(lease.observed_pids)))
+    if failures:
+        raise RuntimeError("; ".join(failures))
+
+
+def _shutdown_daemon(lease: _TaskSessionLease, pid_path: Path, socket_path: Path) -> None:
     # A socket is evidence that something may still own the isolated runtime.
     # Never drop a lease merely because the PID record vanished or was replaced
     # by a symlink: that would make an unverified daemon look released.
@@ -225,17 +319,16 @@ def _shutdown(lease: _TaskSessionLease) -> None:
     if not pid_path.exists():
         if socket_path.exists():
             raise RuntimeError("Browser Use harness runtime is ambiguous: socket exists but pid record is missing")
-        return  # The CLI never started a harness, or it already exited.
-    expected_pid = int(pid_path.read_text(encoding="utf-8").strip())
-    if expected_pid <= 0:
-        raise RuntimeError("Browser Use harness pid record is invalid")
+        return  # This daemon already exited.
+    expected_pid = _read_pid(pid_path)
     pong = _ipc(socket_path, {"meta": "ping"})
     if pong.get("pong") is not True or pong.get("pid") != expected_pid:
         raise RuntimeError("Browser Use harness did not prove PID identity")
+    lease.observed_pids.add(expected_pid)
     response = _ipc(socket_path, {"meta": "shutdown"}, timeout_s=5.0)
     if response.get("ok") is not True:
         raise RuntimeError(f"Browser Use harness rejected shutdown: {response.get('error') or response}")
-    _wait_for_daemon_exit(lease, expected_pid)
+    _wait_for_daemon_exit(lease, expected_pid, pid_path, socket_path)
 
 
 def _finish_lease(lease: _TaskSessionLease) -> None:
